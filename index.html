@@ -223,7 +223,7 @@ header,.hero h1,.lead,.actions,.perks,.mock{animation:rise .7s cubic-bezier(.2,.
       <p class="note">This version suits small groups (up to about 6 people). The first person to enter a code becomes the room host, and new people can join as long as the host stays in the room.</p>
     </section>
 
-    <footer>vjvc meet &nbsp;|&nbsp; vjvc.ir &nbsp;|&nbsp; v3</footer>
+    <footer>vjvc meet &nbsp;|&nbsp; vjvc.ir &nbsp;|&nbsp; v4</footer>
   </div>
 </div>
 
@@ -260,7 +260,7 @@ header,.hero h1,.lead,.actions,.perks,.mock{animation:rise .7s cubic-bezier(.2,.
 const TURN_API = '/api/turn';
 // Fallback public servers (best effort; the shared TURN login may not always work).
 const STATIC_ICE = [
-  {urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'},{urls:'stun:stun.cloudflare.com:3478'},
+  {urls:'stun:stun.cloudflare.com:3478'},{urls:'stun:stun.l.google.com:19302'},
   {urls:['turn:openrelay.metered.ca:80','turn:openrelay.metered.ca:443','turns:openrelay.metered.ca:443?transport=tcp'],username:'openrelayproject',credential:'openrelayproject'}
 ];
 // 2) Your own PeerServer (optional), e.g. {host:'peers.example.com', port:443, path:'/', secure:true}
@@ -830,20 +830,28 @@ async function runDiag(){
   const flat = ICE.map(x => [].concat(x.urls).join(' '));
   const custom = flat.filter(u => /turns?:/.test(u) && !/openrelay/.test(u)).length;
   res(s, custom > 0, custom ? 'Loaded ' + custom + ' TURN server group(s) from /api/turn' : '/api/turn returned no servers', custom ? '' : 'Open ' + location.origin + '/api/turn in a new tab. It must list servers. If it shows [] or an error, check the environment variables and Redeploy.');
-  s = row('Network paths (STUN and TURN)');
-  const gather = async policy => {
-    const pc = new RTCPeerConnection({iceServers:ICE, iceTransportPolicy:policy}), types = new Set();
+  const sS = row('Network paths (STUN)'), sT = row('TURN relay');
+  // Stop as soon as the wanted candidate shows up instead of waiting for every server to answer or time out.
+  const gather = async (policy, want) => {
+    const pc = new RTCPeerConnection({iceServers:ICE, iceTransportPolicy:policy}), types = new Set(), t0 = performance.now();
+    let ms = null;
     pc.createDataChannel('x');
-    pc.onicecandidate = e => { if(e.candidate){ const m = / typ (\w+)/.exec(e.candidate.candidate); if(m) types.add(m[1]); } };
-    await pc.setLocalDescription(await pc.createOffer());
-    await new Promise(r => { const t = setTimeout(r, 8000); pc.onicegatheringstatechange = () => { if(pc.iceGatheringState === 'complete'){ clearTimeout(t); r(); } }; });
-    pc.close(); return types;
+    const done = new Promise(r => {
+      const to = setTimeout(r, 6000);
+      pc.onicecandidate = e => {
+        if(!e.candidate){ clearTimeout(to); r(); return; }
+        const m = / typ (\w+)/.exec(e.candidate.candidate);
+        if(m){ types.add(m[1]); if(m[1] === want && ms == null){ ms = Math.round(performance.now() - t0); clearTimeout(to); r(); } }
+      };
+    });
+    try{ await pc.setLocalDescription(await pc.createOffer()); await done; }catch(e){}
+    pc.close(); return {types, ms};
   };
-  let all = new Set(), rel = new Set();
-  try{ all = await gather('all'); rel = await gather('relay'); }catch(e){}
-  res(s, all.has('srflx'), all.has('srflx') ? 'Public address found (STUN works)' : 'No public address found', all.has('srflx') ? '' : 'Calls with people on other networks will not work. STUN may be blocked here.');
-  s = row('TURN relay');
-  res(s, rel.has('relay'), rel.has('relay') ? 'TURN relay works' : 'No relay path available', rel.has('relay') ? '' : 'The TURN credentials are wrong or expired, or the TURN servers are blocked on this network. Fix this first: without it many calls fail or look weak.');
+  let g1 = {types:new Set(), ms:null}, g2 = {types:new Set(), ms:null};
+  try{ [g1, g2] = await Promise.all([gather('all', 'srflx'), gather('relay', 'relay')]); }catch(e){}
+  const sec = m => (m / 1000).toFixed(1) + ' s';
+  res(sS, g1.ms != null, g1.ms != null ? 'Public address found in ' + sec(g1.ms) + ' (STUN works)' : 'No public address found', g1.ms != null ? '' : 'Calls with people on other networks will not work. STUN may be blocked here.');
+  res(sT, g2.ms != null, g2.ms != null ? 'TURN relay works, answered in ' + sec(g2.ms) : 'No relay path available', g2.ms != null ? (g2.ms > 2500 ? 'Slow relay. Calls through it may look weak. Try Cloudflare TURN (see README).' : '') : 'The TURN credentials are wrong or expired, or the TURN servers are blocked on this network. Fix this first: without it many calls fail or look weak.');
   const sum = document.createElement('div'); sum.className = 'dsum';
   sum.textContent = bad ? 'Fix the items marked with a cross first, then run the test again.' : 'All checks passed. If a call still fails, ask the other person to run this test too, since their network may be the problem.';
   out.append(sum);
