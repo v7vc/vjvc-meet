@@ -162,6 +162,10 @@ header,.hero h1,.lead,.actions,.perks,.mock{animation:rise .7s cubic-bezier(.2,.
 .invite{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px;background:var(--panel);border:1px solid var(--pri);border-radius:16px;padding:14px 18px;max-width:30em;margin-bottom:12px;animation:rise .6s backwards}
 .invite small{display:block;color:var(--mut)}.invite b{font-size:1.2rem;letter-spacing:.06em;direction:ltr;display:inline-block}
 .lnk{background:none;color:var(--soft);text-decoration:underline;padding:4px 0;font-size:.9rem}
+/* connection quality */
+.sig{display:none;align-items:center;gap:4px;color:#86efac;font-size:.7rem;white-space:nowrap}
+.sig.on{display:flex}.sig.fair{color:#fde68a}.sig.poor{color:#fda4af}
+#t-me .sig{display:none!important}
 @media(max-width:820px){.hero{grid-template-columns:1fr;gap:30px}.points{grid-template-columns:1fr;gap:20px}.mock{order:-1}.join{flex:1}.join input{width:100%}}
 @media(prefers-reduced-motion:reduce){.mock div:nth-child(1){animation:none}}
 </style>
@@ -228,6 +232,7 @@ header,.hero h1,.lead,.actions,.perks,.mock{animation:rise .7s cubic-bezier(.2,.
     <button class="cb" id="cam" aria-label="Camera"><iconify-icon icon="lucide:video"></iconify-icon></button>
     <button class="cb on" id="ns" aria-label="Noise suppression" title="Noise suppression"><iconify-icon icon="lucide:audio-lines"></iconify-icon></button>
     <button class="cb" id="share" aria-label="Share screen"><iconify-icon icon="lucide:monitor-up"></iconify-icon></button>
+    <button class="cb" id="saver" aria-label="Data saver" title="Data saver"><iconify-icon icon="lucide:gauge"></iconify-icon></button>
     <button class="cb" id="chatBtn" aria-label="Chat"><iconify-icon icon="lucide:message-square"></iconify-icon><b class="bd hidden" id="bd">0</b></button>
     <button class="cb leave" id="leave" aria-label="Leave"><iconify-icon icon="lucide:phone-off"></iconify-icon></button>
   </div>
@@ -240,14 +245,14 @@ header,.hero h1,.lead,.actions,.perks,.mock{animation:rise .7s cubic-bezier(.2,.
 
 <script>
 /* ===== CONFIG ===== */
-// 1) TURN relay (fixes most "we both joined but can't see each other" cases).
-//    Sign up free at https://www.metered.ca/tools/openrelay/ (20 GB/month), then paste your credentials URL here:
-//    'https://YOURAPP.metered.live/api/v1/turn/credentials?apiKey=YOUR_API_KEY'
-const TURN_API = 'https://vjvc.metered.live/api/v1/turn/credentials?apiKey=3a14583c610c9366b011568ac163a5c1421f';
-// Best-effort public servers used when no TURN_API is set (the shared TURN login may not always work).
+// 1) TURN relay. By default the app asks its own Vercel function (/api/turn), which keeps your TURN keys secret.
+//    Set the environment variables described in the README. You can also point this at any URL that returns an
+//    array of ICE servers, e.g. 'https://YOURAPP.metered.live/api/v1/turn/credentials?apiKey=YOUR_API_KEY'.
+const TURN_API = '/api/turn';
+// Fallback public servers (best effort; the shared TURN login may not always work).
 const STATIC_ICE = [
   {urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'},{urls:'stun:stun.cloudflare.com:3478'},
-  {urls:['turn:openrelay.metered.ca:80','turn:openrelay.metered.ca:443','turns:openrelay.metered.ca:443?transport=tcp'],username:'907a5ec64fa286cd701f24ab',credential:'3a14583c610c9366b011568ac163a5c1421f'}
+  {urls:['turn:openrelay.metered.ca:80','turn:openrelay.metered.ca:443','turns:openrelay.metered.ca:443?transport=tcp'],username:'openrelayproject',credential:'openrelayproject'}
 ];
 // 2) Your own PeerServer (optional), e.g. {host:'peers.example.com', port:443, path:'/', secure:true}
 const PEER_SERVER = null;
@@ -262,12 +267,17 @@ let ICE = STATIC_ICE;
 let ac, t0, peer, camStream, outStream, screenTrack, code, myId = '', isHost = false, sigTimer, sigTries = 0, restarts = 0, wl;
 let calls = {}, dc = {}, profiles = {}, states = {}, roster = new Set(), announced = new Set(), tries = {};
 let me = {name:'', avatar:''};
+let saver = false, prefLow = {}, rbT;
 
 async function loadIce(){
   if(!TURN_API) return;
   try{
-    const r = await fetch(TURN_API, {cache:'no-store'}), j = await r.json();
-    if(Array.isArray(j) && j.length) ICE = [...j, ...STATIC_ICE.filter(x => String(x.urls).startsWith('stun'))];
+    const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 5000);
+    const r = await fetch(TURN_API, {cache:'no-store', signal:ctl.signal}); clearTimeout(to);
+    if(!r.ok) return;
+    const j = await r.json();
+    const list = Array.isArray(j) ? j : (j && j.iceServers ? [].concat(j.iceServers) : []);
+    if(list.length) ICE = [...list, ...STATIC_ICE.filter(x => String(x.urls).startsWith('stun'))];
   }catch(e){}
 }
 function mkPeer(id){
@@ -428,6 +438,7 @@ async function enter(c){
   setNet('connecting'); keepAwake();
   t0 = Date.now();
   setInterval(() => { const s = Math.floor((Date.now()-t0)/1000), m = String(Math.floor(s/60)%60).padStart(2,'0'); $('timer').textContent = (s>=3600 ? Math.floor(s/3600)+':' : '') + m + ':' + String(s%60).padStart(2,'0'); }, 1000);
+  setInterval(qTick, 3000);
   await loadIce();
   tryHost();
 }
@@ -532,10 +543,11 @@ function st(){
   return {mic: !!(a && !a.dummy && a.enabled), cam: !!screenTrack || !!(v && !v.dummy && v.enabled)};
 }
 function bc(msg){ Object.values(dc).forEach(c => { if(c.open){ try{ c.send(msg); }catch(e){} } }); }
-function syncSelf(){ refreshTile('me'); bc({type:'state', ...st()}); }
+function hello(){ return {type:'hi', p:me, ...st(), low:saver}; }
+function syncSelf(){ refreshTile('me'); bc({type:'state', ...st()}); setTimeout(rebalance, 300); }
 function register(c){
   dc[c.peer] = c;
-  const hi = () => c.send({type:'hi', p:me, ...st()});
+  const hi = () => c.send(hello());
   c.open ? hi() : c.on('open', hi);
   c.on('data', d => onMsg(c, d));
   c.on('error', () => {});
@@ -552,7 +564,10 @@ function onMsg(c, d){
     const av = String(d.p && d.p.avatar || '');
     profiles[c.peer] = {name:String(d.p && d.p.name || 'Guest').slice(0,24), avatar: av.length < 60000 ? av : ''};
     states[c.peer] = {mic:d.mic, cam:d.cam};
+    prefLow[c.peer] = !!d.low;
     announce(c.peer);
+  } else if(d.type === 'pref'){
+    prefLow[c.peer] = !!d.low; if(calls[c.peer]) applyTier(calls[c.peer]); return;
   } else if(d.type === 'state'){
     states[c.peer] = {mic:d.mic, cam:d.cam};
   } else if(d.type === 'peers' && Array.isArray(d.ids)){
@@ -575,7 +590,7 @@ function track(call, out){
   call.on('stream', s => {
     if(calls[id] !== call) return;
     tries[id] = 0; addTile(id, s, false); setStatus(id, '');
-    if(dc[id] && dc[id].open){ try{ dc[id].send({type:'hi', p:me, ...st()}); }catch(e){} }
+    if(dc[id] && dc[id].open){ try{ dc[id].send(hello()); }catch(e){} }
   });
   call.on('close', () => { if(calls[id] === call && !call._retry) drop(id); });
   call.on('error', () => { if(calls[id] === call && !call._retry) fail(id); });
@@ -588,7 +603,7 @@ function watchdog(call){
     const pc = call.peerConnection;
     if(!pc){ if(Date.now() - since > 20000) fail(id); return; }
     const s = pc.iceConnectionState;
-    if(s === 'connected' || s === 'completed'){ since = Date.now(); if(bad){ bad = 0; setStatus(id, ''); } return; }
+    if(s === 'connected' || s === 'completed'){ since = Date.now(); if(bad){ bad = 0; setStatus(id, ''); } if(!call._applied){ call._applied = true; applyTier(call); } return; }
     if(s === 'disconnected'){
       setStatus(id, 'Reconnecting…');
       if(++bad > 3 && Date.now() - lastRestart > 10000){ lastRestart = Date.now(); try{ pc.restartIce(); }catch(e){} }
@@ -616,12 +631,12 @@ function fail(id){
 function drop(id){
   const call = calls[id]; if(call){ clearInterval(call._wd); try{ call._retry = true; call.close(); }catch(e){} }
   const nm = (profiles[id] && profiles[id].name) || 'Someone';
-  delete calls[id]; delete profiles[id]; delete states[id]; delete tries[id];
+  delete calls[id]; delete profiles[id]; delete states[id]; delete tries[id]; delete prefLow[id];
   if(dc[id]){ try{ dc[id].close(); }catch(e){} delete dc[id]; }
   const t = $('t-'+id); if(t) t.remove(); count();
   if(announced.delete(id)){ chime(false); toast(nm + ' left'); }
 }
-function count(){ $('count').textContent = document.querySelectorAll('.tile').length; }
+function count(){ $('count').textContent = document.querySelectorAll('.tile').length; clearTimeout(rbT); rbT = setTimeout(rebalance, 500); }
 function setStatus(id, text){
   const t = $('t-'+id); if(!t) return;
   const e = t.querySelector('.st'); e.textContent = text;
@@ -634,7 +649,7 @@ function addTile(id, stream, self){
   if(!t){
     isNew = true;
     t = document.createElement('div'); t.className = 'tile'; t.id = 't-'+id;
-    t.innerHTML = '<video autoplay playsinline></video><div class="ava"><i class="rp"></i><div class="av"></div><div class="st"></div></div><span class="tag"><span class="av mini"></span><span class="nm"></span></span><iconify-icon class="mi" icon="lucide:mic-off"></iconify-icon>';
+    t.innerHTML = '<video autoplay playsinline></video><div class="ava"><i class="rp"></i><div class="av"></div><div class="st"></div></div><span class="tag"><span class="av mini"></span><span class="nm"></span><span class="sig"><iconify-icon icon="lucide:signal-high"></iconify-icon><small></small></span></span><iconify-icon class="mi" icon="lucide:mic-off"></iconify-icon>';
     $('grid').append(t);
   }
   if(stream){
@@ -703,6 +718,72 @@ $('chatBtn').onclick = () => setChat(!chatOpen);
 $('chatX').onclick = () => setChat(false);
 $('send').onclick = sendChat;
 $('chatIn').onkeydown = e => { if(e.key === 'Enter') sendChat(); else if(e.key === 'Escape') setChat(false); };
+
+/* ---------- adaptive quality ---------- */
+// Video tiers: bitrate cap, resolution downscale, frame rate. Audio always keeps priority.
+const TIERS = [{bps:1500e3,scale:1,fps:30},{bps:700e3,scale:1.5,fps:30},{bps:350e3,scale:2,fps:24},{bps:180e3,scale:3,fps:15},{bps:80e3,scale:4,fps:10}];
+function baseTier(){ const n = Object.keys(calls).length; return [0,0,1,2,3][Math.min(n,4)]; }
+async function applyTier(call){
+  try{
+    const pc = call.peerConnection; if(!pc) return;
+    const snd = pc.getSenders(), vs = snd.find(x => x.track && x.track.kind === 'video');
+    if(vs){
+      let i = Math.min(4, baseTier() + (call._adj || 0));
+      if(prefLow[call.peer]) i = 4;
+      if(saver) i = Math.max(i, 3);
+      const t = TIERS[i], p = vs.getParameters();
+      if(!p.encodings || !p.encodings.length) p.encodings = [{}];
+      const e = p.encodings[0];
+      if(screenTrack){ e.maxBitrate = Math.max(t.bps, 800e3); e.scaleResolutionDownBy = 1; e.maxFramerate = 15; p.degradationPreference = 'maintain-resolution'; }
+      else { e.maxBitrate = t.bps; e.scaleResolutionDownBy = t.scale; e.maxFramerate = t.fps; p.degradationPreference = 'maintain-framerate'; }
+      try{ await vs.setParameters(p); }catch(_){ delete p.degradationPreference; await vs.setParameters(p); }
+    }
+    const as = snd.find(x => x.track && x.track.kind === 'audio');
+    if(as && !call._aset){
+      const p = as.getParameters();
+      if(!p.encodings || !p.encodings.length) p.encodings = [{}];
+      p.encodings[0].maxBitrate = 48000; p.encodings[0].networkPriority = 'high'; p.encodings[0].priority = 'high';
+      await as.setParameters(p); call._aset = true;
+    }
+  }catch(e){}
+}
+function rebalance(){ Object.values(calls).forEach(applyTier); }
+async function qTick(){
+  for(const id of Object.keys(calls)){
+    const call = calls[id], pc = call && call.peerConnection;
+    if(!pc || !/^(connected|completed)$/.test(pc.iceConnectionState)) continue;
+    let rep; try{ rep = await pc.getStats(); }catch(e){ continue; }
+    let rtt = null, relay = false, outLoss = 0, lost = 0, recv = 0;
+    rep.forEach(r => {
+      const kind = r.kind || r.mediaType;
+      if(r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded'){
+        if(r.currentRoundTripTime != null) rtt = r.currentRoundTripTime;
+        const l = rep.get(r.localCandidateId), m = rep.get(r.remoteCandidateId);
+        relay = !!((l && l.candidateType === 'relay') || (m && m.candidateType === 'relay'));
+      } else if(r.type === 'remote-inbound-rtp' && kind === 'video' && r.fractionLost != null){ outLoss = r.fractionLost; }
+      else if(r.type === 'inbound-rtp' && kind === 'video'){ lost = r.packetsLost || 0; recv = r.packetsReceived || 0; }
+    });
+    const pv = call._prev || {lost, recv}, dl = Math.max(0, lost - pv.lost), dr = Math.max(0, recv - pv.recv);
+    call._prev = {lost, recv};
+    const worst = Math.max(outLoss, dl + dr ? dl / (dl + dr) : 0);
+    const bad = outLoss > .08 || (rtt != null && rtt > .7), good = outLoss < .02 && (rtt == null || rtt < .3);
+    call._bad = bad ? (call._bad || 0) + 1 : 0; call._good = good ? (call._good || 0) + 1 : 0;
+    if(call._bad >= 2){ call._adj = Math.min(4, (call._adj || 0) + 1); call._bad = 0; applyTier(call); }
+    else if(call._good >= 6 && call._adj > 0){ call._adj--; call._good = 0; applyTier(call); }
+    const lvl = (worst > .08 || (rtt != null && rtt > .6)) ? 'poor' : (worst > .03 || (rtt != null && rtt > .3)) ? 'fair' : 'good';
+    const t = $('t-'+id), sg = t && t.querySelector('.sig');
+    if(sg){
+      sg.className = 'sig on ' + (lvl === 'good' ? '' : lvl);
+      sg.querySelector('iconify-icon').setAttribute('icon', lvl === 'good' ? 'lucide:signal-high' : lvl === 'fair' ? 'lucide:signal-medium' : 'lucide:signal-low');
+      sg.querySelector('small').textContent = (relay ? 'relay' : 'direct') + (rtt != null ? ' · ' + Math.round(rtt * 1000) + ' ms' : '');
+    }
+  }
+}
+$('saver').onclick = () => {
+  saver = !saver; $('saver').classList.toggle('on', saver);
+  bc({type:'pref', low:saver}); rebalance();
+  toast(saver ? 'Data saver on: lower video quality sent and received' : 'Data saver off');
+};
 
 /* ---------- controls ---------- */
 function toggle(btn, kind, iconOn, iconOff){
