@@ -15,6 +15,7 @@ The whole app is a single static file, `index.html`, so it deploys anywhere that
 - Speaking halo: the active speaker's avatar glows and ripples in proportion to their voice level, and the mic button pulses for your own voice
 - In-meeting chat for everyone: text messages go to every participant, with an unread badge and a preview toast. The host keeps the last 100 messages so people who join later see the recent history
 - Live mic and camera state shared between participants (muted badge, avatar shown when the camera is off)
+- **Test my connection** button on the home page: checks browser support, camera and microphone, the signaling server, your TURN servers, and real STUN/TURN network paths, and explains in plain language what to fix
 - Join and leave sounds with a "Name joined" notice
 - Connection status chip, per-person "Connecting / Reconnecting / Retrying" states, and clear on-screen error messages
 - Call timer and participant count
@@ -112,6 +113,8 @@ The free public PeerJS cloud can be slow or unavailable, and some countries or n
 - **Screen sharing** is not available in most mobile browsers.
 
 ## Troubleshooting
+
+**Start here:** on the home page, click **Test my connection**. Every red item tells you what is wrong. Run it on both people's devices. The footer shows the app version (`v3`), so you can confirm the newest file is deployed.
 
 | Problem | Likely cause and fix |
 | --- | --- |
